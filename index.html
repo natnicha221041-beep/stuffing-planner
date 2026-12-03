@@ -3194,7 +3194,7 @@ const { parseExportPlan, applyImport } = __require("backend/services/kk/importer
 const { planGrid, planCsv, unitsCsv, shipmentDetail, dailySummary, dashboard } = __require("backend/services/kk/views.js");
 const { XLSX_MIME } = __require("backend/lib/xlsxWrite.js");
 const {
-  packGrid, packDaily, setPackingRecord, autoPackPlan, rolloverPacking, parsePackingFile, applyPackingImport, packingCsv, linesOf, packForecast, packingWorkbook, packingReport, rebalanceCarry, reconcilePlan, reconcileSite, forwardPackPlan, autoPlanCandidates, resetPlanTarget, transfersOf, packDailyRange, carryIn, carryOut,
+  packGrid, packDaily, setPackingRecord, autoPackPlan, rolloverPacking, parsePackingFile, applyPackingImport, packingCsv, linesOf, packForecast, packingWorkbook, packingReport, rebalanceCarry, reconcilePlan, moveShipmentLine, reconcileSite, forwardPackPlan, autoPlanCandidates, resetPlanTarget, transfersOf, packDailyRange, carryIn, carryOut,
 } = __require("backend/services/kk/packing.js");
 
 const kkRouter = Router();
@@ -3381,10 +3381,16 @@ kkRouter.patch('/shipments/:id', (req, res) => {
     data.lines = [{ product: data.product ?? s.product, mt: data.mt ?? s.mt, bags: data.bags ?? s.bags, bagType: data.bagType ?? s.bagType, palletType: data.palletType ?? s.palletType }];
   }
   const days = store.find('shipmentPlans', (p) => p.shipmentId === s.id).map((p) => ({ siteCode: s.siteCode, date: p.date }));
-  const { issues } = kkGuarded(() => { store.update('shipments', s.id, data); syncUnits(s.id); if (data.packOpening !== undefined || data.bags !== undefined || data.packingMtPerBag !== undefined || data.product !== undefined || data.status !== undefined) rebalanceCarry(s.id); }, {
+  let replan = [];
+  const { issues } = kkGuarded(() => {
+    store.update('shipments', s.id, data); syncUnits(s.id);
+    if (data.packOpening !== undefined || data.bags !== undefined || data.packingMtPerBag !== undefined || data.product !== undefined || data.status !== undefined) rebalanceCarry(s.id);
+    // เปลี่ยนสายบรรจุ → ย้ายแผนรายวันไปสายใหม่ และจัดให้ไม่เกินกำลังสายใหม่
+    if (data.packLine !== undefined && data.packLine !== s.packLine) replan = moveShipmentLine(s.id, data.packLine);
+  }, {
     force: isForce(req), scope: { shipmentIds: [s.id], days },
   });
-  res.json({ ...shipmentDetail(s.id), issues });
+  res.json({ ...shipmentDetail(s.id), issues, carry: replan });
 });
 
 kkRouter.delete('/shipments/:id', (req, res) => {
@@ -4365,6 +4371,7 @@ Object.defineProperty(__exports, "carryOut", { enumerable: true, get: () => carr
 Object.defineProperty(__exports, "openingOf", { enumerable: true, get: () => openingOf });
 Object.defineProperty(__exports, "rebalanceCarry", { enumerable: true, get: () => rebalanceCarry });
 Object.defineProperty(__exports, "reconcilePlan", { enumerable: true, get: () => reconcilePlan });
+Object.defineProperty(__exports, "moveShipmentLine", { enumerable: true, get: () => moveShipmentLine });
 Object.defineProperty(__exports, "reconcileSite", { enumerable: true, get: () => reconcileSite });
 Object.defineProperty(__exports, "resetPlanTarget", { enumerable: true, get: () => resetPlanTarget });
 Object.defineProperty(__exports, "transfersOf", { enumerable: true, get: () => transfersOf });
@@ -4537,6 +4544,23 @@ function rebalanceCarry(shipmentId, depth = 0, moves = []) {
  * สินค้าคนละรหัสไม่นำมากระทบยอดกัน · Shipment หลายสินค้า (A + B) กระทบยอดเฉพาะตัวเอง
  * Shipment ที่ยังไม่เคยลงแผน/บรรจุเลย ไม่ถูกจัดให้อัตโนมัติ (ใช้ "จัดแผนบรรจุอัตโนมัติ" หรือพิมพ์แผนเอง)
  */
+/**
+ * เปลี่ยนสายบรรจุของ Shipment: ย้ายแผนวันนี้เป็นต้นไปที่ยังไม่มียอดจริงไปสายใหม่ แล้วกระทบยอดให้ไม่เกินกำลังสายใหม่
+ * (ยอดจริงที่บันทึกแล้วอยู่สายเดิม ไม่ถูกย้าย)
+ */
+function moveShipmentLine(shipmentId, lineCode, { today = todayISO() } = {}) {
+  const s = store.get('shipments', shipmentId);
+  if (!s || !lineCode) return [];
+  const recs = store.find('packingRecords', (r) => r.shipmentId === s.id && r.actualBags == null && r.date >= today && !r.rolledOver && r.lineCode !== lineCode && (r.plannedBags || 0) > 0);
+  for (const r of recs) {
+    const bags = r.plannedBags;
+    upsertRecord(s.id, r.date, r.lineCode, { plannedBags: 0 });
+    const ex = findRecord(s.id, r.date, lineCode);
+    upsertRecord(s.id, r.date, lineCode, { plannedBags: (ex?.actualBags == null ? (ex?.plannedBags || 0) : 0) + bags });
+  }
+  return reconcilePlan(s.id, { today });
+}
+
 function reconcilePlan(shipmentId, { today = todayISO() } = {}) {
   const s0 = store.get('shipments', shipmentId);
   if (!s0 || !needsPacking(s0)) return [];
@@ -4644,6 +4668,15 @@ function reconcileSite(siteCode) {
   store.transaction(() => {
     const ships = store.find('shipments', (s) => s.siteCode === siteCode);
     for (const s of ships) changes.push(...rebalanceCarry(s.id));
+    // ซ่อมข้อมูล: เลือกสายใน Shipment แล้ว แต่แผนข้างหน้าทั้งหมดยังอยู่สายเดิมสายเดียว → ย้ายตามสายที่เลือก
+    const today = todayISO();
+    for (const s of ships) {
+      if (!s.packLine || !needsPacking(s)) continue;
+      if (!store.findOne('packingLines', (l) => l.code === s.packLine && l.siteCode === s.siteCode)) continue;
+      const fut = store.find('packingRecords', (r) => r.shipmentId === s.id && r.actualBags == null && r.date >= today && !r.rolledOver && (r.plannedBags || 0) > 0);
+      const lines = new Set(fut.map((r) => r.lineCode));
+      if (fut.length && lines.size === 1 && !lines.has(s.packLine)) changes.push(...moveShipmentLine(s.id, s.packLine, { today }));
+    }
     const done = new Set();
     for (const s of ships) {
       const key = prodKey(s) || s.id;
@@ -5177,7 +5210,7 @@ function forwardPackPlan({ siteCode = 'KK', startDate, endDate, shipmentIds = nu
     const assigned = new Map(); // สินค้าเดียวกันในรอบนี้ → สายเดียวกัน (บรรจุต่อเนื่องกัน)
     for (const it of items) {
       const key = prodKey(it.s);
-      it.line = it.lastLine || prodLine(it) || (key && assigned.get(key)) || (lineSet.has(it.s.packLine) ? it.s.packLine : null)
+      it.line = (lineSet.has(it.s.packLine) ? it.s.packLine : null) || it.lastLine || prodLine(it) || (key && assigned.get(key))
         || lines.map((l) => l.code).sort((a, b) => workOn[a] / lines.find((l) => l.code === a).maxBagsPerDay - workOn[b] / lines.find((l) => l.code === b).maxBagsPerDay)[0];
       workOn[it.line] += it.need;
       if (key && !assigned.has(key)) assigned.set(key, it.line);
@@ -9948,7 +9981,7 @@ function mainTable(g, site, rerender) {
     tr.append(h('td', selectEl(lineOpts, r.line, {
       style: { padding: '3px 6px' },
       onchange: async (e) => {
-        try { await api.patch(`/kk/shipments/${r.id}`, { packLine: e.target.value, force: true }); toast(`ตั้งสายบรรจุ ${r.code} = ${e.target.value}`, 'success', 1500); rerender(); } catch (err) { toast(err.message, 'error'); }
+        try { const res = await api.patch(`/kk/shipments/${r.id}`, { packLine: e.target.value, force: true }); toast(`ย้าย ${r.code} ไปสาย ${e.target.value} แล้ว (แผนข้างหน้าย้ายตาม และจัดให้ไม่เกินกำลังสาย)`, 'success', 3000); if (res.carry?.length) showCarry(res.carry); rerender(); } catch (err) { toast(err.message, 'error'); }
       },
     })));
     tr.append(h('td.num', h('b', fmt.mt(r.mt)), h('div.sub', `${fmt.num(r.bags)} ถุง`)));
