@@ -3565,7 +3565,7 @@ kkRouter.post('/packing/rebalance', (req, res) => {
   res.json({ carry });
 });
 // กระทบยอดแผนบรรจุทั้งหน้างาน (ทุกสินค้า): ปรับแผนวันถัดไปให้พอดีกับยอดบรรจุจริง
-kkRouter.post('/packing/reconcile', (req, res) => res.json({ carry: reconcileSite(req.body.siteCode || 'KK') }));
+kkRouter.post('/packing/reconcile', (req, res) => res.json({ carry: reconcileSite(req.body.siteCode || 'KK', { force: true }) })); // กดปุ่มเอง = จัดใหม่เต็มกำลังสาย
 kkRouter.put('/packing/records', (req, res) => {
   res.json(setPackingRecord(req.body, { force: isForce(req) }));
 });
@@ -4558,10 +4558,29 @@ function moveShipmentLine(shipmentId, lineCode, { today = todayISO() } = {}) {
     const ex = findRecord(s.id, r.date, lineCode);
     upsertRecord(s.id, r.date, lineCode, { plannedBags: (ex?.actualBags == null ? (ex?.plannedBags || 0) : 0) + bags });
   }
-  return reconcilePlan(s.id, { today });
+  const out = reconcilePlan(s.id, { today });
+  // สายเดิม/สายใหม่เป็นสายที่ลดกำลังสายอื่น (แพคมือ) → กำลังสายอื่นเปลี่ยน: จัดแผนสินค้าอื่นใหม่ให้เต็มกำลัง
+  const touched = new Set([...recs.map((r) => r.lineCode), lineCode]);
+  const borrower = [...touched].some((c) => reduceOthersOf(store.findOne('packingLines', (l) => l.code === c && l.siteCode === s.siteCode)) > 0);
+  if (recs.length && borrower) out.push(...reflowSite(s.siteCode, { today, skip: s.id }));
+  return out;
+}
+/** จัดแผนทุกสินค้าในหน้างานใหม่ให้เต็มกำลังสาย (ใช้เมื่อกำลังสายเปลี่ยน) */
+function reflowSite(siteCode, { today = todayISO(), skip = null } = {}) {
+  const out = [];
+  const done = new Set();
+  const skipKey = skip ? (prodKey(store.get('shipments', skip)) || skip) : null;
+  if (skipKey) done.add(skipKey);
+  for (const x of store.find('shipments', (y) => y.siteCode === siteCode && needsPacking(y))) {
+    const key = prodKey(x) || x.id;
+    if (done.has(key)) continue;
+    done.add(key);
+    out.push(...reconcilePlan(x.id, { today, force: true }));
+  }
+  return out;
 }
 
-function reconcilePlan(shipmentId, { today = todayISO() } = {}) {
+function reconcilePlan(shipmentId, { today = todayISO(), force = false } = {}) {
   const s0 = store.get('shipments', shipmentId);
   if (!s0 || !needsPacking(s0)) return [];
   const key = prodKey(s0);
@@ -4598,7 +4617,7 @@ function reconcilePlan(shipmentId, { today = todayISO() } = {}) {
     const fits = queue.every((q) => planned(q.s.id) === q.need)
       && !open.some((r) => lastAct && r.date <= lastAct)
       && !open.some((r) => { const L = store.findOne('packingLines', (l) => l.code === r.lineCode && l.siteCode === s0.siteCode); return L?.maxBagsPerDay && lineUsage(L.code, r.date) > capOn(L, r.date); });
-    if (fits) return [];
+    if (fits && !force) return []; // force: กำลังสายเปลี่ยน (เช่น งานย้ายเข้า/ออกสายแพคมือ) → จัดใหม่ให้เต็มกำลังที่ได้คืน
   }
 
   // สายที่ใช้ = สายของแผนข้างหน้า (ไม่มีก็สายล่าสุดที่บรรจุ / สายของ Shipment)
@@ -4663,7 +4682,7 @@ function reconcilePlan(shipmentId, { today = todayISO() } = {}) {
 }
 
 /** กระทบยอดทั้งหน้างาน (ทุกสินค้า): ยกยอดถุงเกิน + ปรับแผนวันถัดไป — เรียกซ้ำได้ ผลลัพธ์คงเดิม */
-function reconcileSite(siteCode) {
+function reconcileSite(siteCode, { force = false } = {}) {
   const changes = [];
   store.transaction(() => {
     const ships = store.find('shipments', (s) => s.siteCode === siteCode);
@@ -4682,7 +4701,7 @@ function reconcileSite(siteCode) {
       const key = prodKey(s) || s.id;
       if (done.has(key)) continue;
       done.add(key);
-      changes.push(...reconcilePlan(s.id));
+      changes.push(...reconcilePlan(s.id, { force }));
     }
   });
   return changes;
@@ -9761,7 +9780,7 @@ async function render(root, { rerender, kkMeta }) {
     h('button.btn', { type: 'button', onclick: () => openPackImport(rerender) }, '⬆ นำเข้าแผนบรรจุ'),
     h('a.btn', { href: `${apiBase}/kk/export/packing.xlsx?site=${encodeURIComponent(site.code)}&from=${state.from}&days=${Math.max(31, state.days)}`, title: 'แผนบรรจุ + Loading date + ตัน + สรุปรายวัน + คาดการณ์' }, '⬇ Excel แผนบรรจุ (ตัน)'),
     h('button.btn', {
-      type: 'button', title: 'ปรับแผนวันถัดไปให้พอดีกับยอดบรรจุจริง (สินค้ารหัสเดียวกัน) — ครบแล้วเริ่ม Shipment ถัดไปทันที',
+      type: 'button', title: 'จัดแผนทุก Shipment ที่ลงแผนไว้ใหม่ให้เต็มกำลังสาย และพอดีกับยอดบรรจุจริง (สินค้ารหัสเดียวกัน) — ใช้เมื่อเปลี่ยนกำลังสาย/ย้ายสาย',
       onclick: async () => {
         try { const r = await api.post('/kk/packing/reconcile', { siteCode: site.code }); showCarry(r.carry); if (!r.carry.length) toast('แผนบรรจุตรงกับยอดจริงแล้ว', 'success', 1800); rerender(); } catch (e) { toast(e.message, 'error'); }
       },
